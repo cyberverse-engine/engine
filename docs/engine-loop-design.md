@@ -3,7 +3,7 @@
 > 状态：目标设计，尚未实现。
 >
 > 本文定义 engine 层的 engine loop：它拥有具体的 logic_runtime 和 RenderRuntime，
-> 通过 runtime 提供的通用 `frame_coordinator` 协调两者的串行/并行执行。
+> 通过 runtime 提供的通用 `coordinator` 协调两者的串行/并行执行。
 > logic_runtime 的内部设计见 `runtime/docs/frame-design.md`；RenderRuntime 见
 > `render-core/docs/frame-design.md`；scene/ECS 内容见
 > `scene/docs/scene-design.md`。
@@ -15,7 +15,7 @@
 ## 1. 定位与结论
 
 1. **engine loop 是 engine 层的组合根。**  
-   它拥有一个 logic_runtime、一个可选的 RenderRuntime、一个 frame_coordinator、
+   它拥有一个 logic_runtime、一个可选的 RenderRuntime、一个 coordinator、
    bridge 绑定和运行配置。它负责把两个独立执行域组装成可启动、可停止的引擎。
 
 2. **engine loop 不拥有内容，也不调度内容。**  
@@ -24,13 +24,13 @@
    logic_runtime/logic_module 的调度、view 和 render graph 分别属于
    logic_runtime 和 render-core。
 
-3. **执行策略由 runtime 的 frame_coordinator 实现。**  
-   engine loop 选择并配置 `serial` 或 `parallel`；frame_coordinator 使用两个 frame
+3. **执行策略由 runtime 的 coordinator 实现。**  
+   engine loop 选择并配置 `serial` 或 `parallel`；coordinator 使用两个 frame
    runner 的执行契约完成线程部署、启动/停止和串并行的执行机制。engine loop 不自己
    实现线程调度细节。
 
 4. **engine loop 不是 runtime 的一部分。**  
-   runtime 的 `frame_coordinator` 不知道 `render_core::render_runtime` 的具体类型，
+   runtime 的 `coordinator` 不知道 `render_core::render_runtime` 的具体类型，
    只接受可执行一帧的 runner 契约；具体 runtime 由 engine loop 拥有和提供。
 
 5. **策略固定在 coordinator/runtime 生命周期内。**  
@@ -50,14 +50,14 @@ engine 层
 └─ EngineLoop
    ├─ logic_runtime（runtime；内部管理多个 logic_module）
    ├─ RenderRuntime（render-core；可无，headless）
-   ├─ frame_coordinator（runtime，通用）
+   ├─ coordinator（runtime，通用）
    │    ├─ logic runner → logic_runtime
    │    └─ render runner → RenderRuntime
    ├─ render bridge 绑定 / 同步策略
    └─ 配置、错误状态和宿主服务
 
 runtime 层
-└─ logic_runtime / frame_coordinator / time / bridge transport
+└─ logic_runtime / coordinator / time / bridge transport
 
 render-core 层
 └─ RenderRuntime / render world / static render graph / submit / present
@@ -79,7 +79,7 @@ runtime ──▶ （不依赖 render-core，也不依赖 scene）
 
 - 一个 logic_runtime 实例；
 - 一个 RenderRuntime 实例，或无渲染时的空实例；
-- 一个 frame_coordinator；
+- 一个 coordinator；
 - 逻辑到渲染的 bridge 绑定及其同步/背压配置；
 - engine loop 配置、运行状态、错误和宿主服务；
 - 切换事务的状态、请求队列、准备/提交/退役阶段和过渡策略。
@@ -103,13 +103,13 @@ scene_instance 和渲染投影由 scene 层准备；logic_runtime 提供模块�
 overlay）的内容属于持久 UI/application 逻辑，不属于任一待切换场景，EngineLoop
 只负责其进入/退出状态和协调。
 
-frame_coordinator 拥有执行层线程、信号和同步资源，但不拥有具体的 logic_runtime /
+coordinator 拥有执行层线程、信号和同步资源，但不拥有具体的 logic_runtime /
 RenderRuntime 对象。engine loop 必须保证两个 runner 在 coordinator 使用期间存活，
 并且在销毁 coordinator 之后再销毁 runtime。
 
-## 3. frame_coordinator 的边界
+## 3. coordinator 的边界
 
-frame_coordinator 是 runtime 提供的通用类型（见
+coordinator 是 runtime 提供的通用类型（见
 `runtime/docs/frame-design.md`）。它：
 
 - 接受 logic runner 和 render runner 两个执行入口；
@@ -132,7 +132,7 @@ coordinator 报告错误时按策略停止整个 engine loop。
 ## 4. 串行执行
 
 ```text
-engine loop 调用线程 / frame_coordinator:
+engine loop 调用线程 / coordinator:
   logic_runtime::run_frame()   // logic frame、active modules、发布批次
   RenderRuntime::run_frame()  // 应用批次、view prepare、graph、提交、present
 ```
@@ -168,7 +168,7 @@ delta，也不改变模块的固定步频率。
 ## 5. 并行执行
 
 ```text
-engine loop 调用线程（logic）          渲染线程（frame_coordinator 拥有）
+engine loop 调用线程（logic）          渲染线程（coordinator 拥有）
   logic_runtime::run_frame()              RenderRuntime::run_frame()
     → 发布完整批次 ─── bridge ───▶       等待/同步 → 应用批次
     → sync/backpressure                  视图 → scene renderer → graph
@@ -177,7 +177,7 @@ engine loop 调用线程（logic）          渲染线程（frame_coordinator �
 
 - logic runner 运行在 engine loop 的调用线程上；该线程通常也承担平台输入和窗口
   事件。
-- render runner 运行在 frame_coordinator 拥有的专用渲染线程上。
+- render runner 运行在 coordinator 拥有的专用渲染线程上。
 - RenderRuntime 的设备、immediate context、surface、presenter、scene renderer
   必须全部在该渲染线程上创建、使用和销毁。
 - 两边各有自己的帧计数、时钟和 frame loop；engine loop 不建立每帧全局 barrier。
@@ -211,14 +211,14 @@ engine loop 调用线程（logic）          渲染线程（frame_coordinator �
 - 串行桥领先量为零；并行桥有可配置 lead 和背压；
 - 串行通常每个 logic frame 对应一个 render frame；并行不保证一一对应；
 - 串行没有独立渲染线程；并行有且只有一个专用渲染线程（首版不增加 RHI 线程）。
-- frame_coordinator 不做 pacing。pacer 是 runner 侧策略，是否启用以及串行时由哪
+- coordinator 不做 pacing。pacer 是 runner 侧策略，是否启用以及串行时由哪
   一侧负责等待，由 engine loop 配置决定；
 - logic_pacer 与 render_pacer 不能共享对象、目标帧率或 deadline；两者的
   `should_throttle()` / `sleep_until_next_frame()` 分别由各自 runner 使用。
 
 ## 7. 模式切换
 
-模式在创建 frame_coordinator 时确定。GPU 资源、设备上下文和 surface 具有线程亲和
+模式在创建 coordinator 时确定。GPU 资源、设备上下文和 surface 具有线程亲和
 性，不能在运行中把同一份 RenderRuntime 从串行迁移到并行，或反向迁移。
 
 切换必须：
@@ -226,14 +226,14 @@ engine loop 调用线程（logic）          渲染线程（frame_coordinator �
 1. 停止向 logic_runtime 提交新帧，等待当前 logic frame 收尾；
 2. 停止发布新批次并排空 bridge；
 3. 等待 render runner 完成并停止；
-4. 销毁 frame_coordinator 和 runtimes；
+4. 销毁 coordinator 和 runtimes；
 5. 以另一策略重新创建 engine loop、coordinator 和 runtimes。
 
 ## 8. 生命周期
 
 ### 8.1 启动
 
-- engine loop 构造 logic_runtime、RenderRuntime（可无）和 frame_coordinator，
+- engine loop 构造 logic_runtime、RenderRuntime（可无）和 coordinator，
   并为两个 runner 提供 `initialize` / `shutdown` 回调；runtime 对象本身始终由
   engine loop 拥有；
 - 调用 `coordinator.start()`。并行模式先创建专用 render 线程并在其上执行
@@ -269,7 +269,7 @@ engine loop 调用线程（logic）          渲染线程（frame_coordinator �
 
 ### 8.3 Headless / 无 surface
 
-- engine loop 可以没有 RenderRuntime；frame_coordinator 只运行 logic runner；
+- engine loop 可以没有 RenderRuntime；coordinator 只运行 logic runner；
 - 有 RenderRuntime 但暂无活动 surface 时，render frame 可以跳过提交/present，但仍
   处理必要桥批次、资源回收和帧边界；
 - 窗口是否可见是宿主/渲染侧状态，不等于 engine loop 自动暂停所有逻辑回调。
@@ -318,7 +318,7 @@ EngineLoop 拥有切换事务的协调者和状态机，但不拥有 scene 内�
 菜单、输入路由、全局 UI、调试控制台等持久模块不属于场景事务，不能在切换时被
 销毁或替换。
 
-普通场景切换不应重建 `frame_coordinator`、设备、surface 或 RenderRuntime；
+普通场景切换不应重建 `coordinator`、设备、surface 或 RenderRuntime；
 这些属于执行模式切换或设备重建，必须按第 7 节完整停止并重建。
 
 ### 9.3 生命周期
@@ -385,7 +385,7 @@ committing 之后不能回滚，只能完成清理或进入关闭流程。
 一致地进入 render runtime。
 
 串行模式可以利用单线程循环的 frame boundary 作为两侧安全点。并行模式下两侧各有
-线程和独立的帧边界，EngineLoop 通过 `frame_coordinator` 的 quiescent API 请求
+线程和独立的帧边界，EngineLoop 通过 `coordinator` 的 quiescent API 请求
 安全边界：`run()` 返回 quiescent 后两侧都不再启动新帧，EngineLoop 提交事务，再
 调用 `resume()`。该协议已实现（包含 bridge drain barrier），不引入每帧全局
 barrier。
@@ -436,8 +436,8 @@ barrier。
 ## 11. 不变量
 
 1. EngineLoop 属于 engine 层，拥有具体 logic_runtime、RenderRuntime 和
-   frame_coordinator；runtime 核心不拥有 engine loop。
-2. runtime 的 frame_coordinator 不依赖 render-core，不拥有具体 runtime，只协调两个
+   coordinator；runtime 核心不拥有 engine loop。
+2. runtime 的 coordinator 不依赖 render-core，不拥有具体 runtime，只协调两个
    runner 的执行与生命周期。
 3. engine loop 不调度 scene/game 层工作内容、view、pass 或 render graph。
 4. 串行模式没有渲染线程，logic/render 在同一调用线程上顺序执行。
@@ -459,7 +459,7 @@ barrier。
 ## 12. 与其他文档的关系
 
 - `runtime/docs/frame-design.md`：逻辑帧、logic_runtime、logic_module、
-  time domain、通用 bridge transport，以及不依赖 render-core 的 frame_coordinator；
+  time domain、通用 bridge transport，以及不依赖 render-core 的 coordinator；
 - `scene/docs/scene-design.md`：ECS world、scene instance、scene system、scene
   manager 和 render_scene 投影；
 - `render-core/docs/frame-design.md`：RenderRuntime、render world、view、scene
@@ -477,7 +477,7 @@ barrier。
 6. RHI 线程、异步 compute 队列和多设备支持。
 7. 模式切换是否提供公开重建 API。
 8. 窗口隐藏、无 surface、调试暂停时的同步和暂停语义。
-9. EngineLoop transition coordinator 的正式状态机/API；frame_coordinator 的
+9. EngineLoop transition coordinator 的正式状态机/API；coordinator 的
    启动/就绪、shutdown 和 quiescent/resume 协议已实现。
 10. quiescent 提交窗口内模块控制、scene/ECS 与 render 切换的顺序、预校验及
     部分失败清理语义；不再新增 runtime 级 module change set API。
